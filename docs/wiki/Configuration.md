@@ -130,6 +130,124 @@ The per-platform `config` block is the corresponding [`chatom`](https://github.c
 
 All of these configs live in-source under [csp_bot/config](https://github.com/Point72/csp-bot/tree/main/csp_bot/config); copy or extend them as the basis for your own.
 
+## Room grants
+
+With `allow_send_messages`, anyone who can reach the REST API can make the bot post anywhere it is a member.
+Room grants limit that per caller and per room.
+They need csp-gateway's `MountPrincipalMiddleware` with `csp_bot.BotAuthorizer` as its authorizer, which takes the place of `MountAPIKeyMiddleware`:
+
+**example/bot/grants.yaml**
+
+```yaml
+# @package _global_
+modules:
+  bot:
+    config:
+      allow_send_messages: true
+      grants:
+        - subjects: [tim]
+          verbs: [admin]
+          rooms: ["*"]
+        - subjects: [svc]
+          verbs: [post]
+          rooms: ["symphony:Deploys"]
+  mount_principal_middleware:
+    _target_: csp_gateway.MountPrincipalMiddleware
+    store:
+      principals:
+        - id: tim
+        - id: svc
+          kind: service
+      api_keys:
+        - principal_id: tim
+          token: ${oc.env:CSP_BOT_TIM_KEY}
+        - principal_id: svc
+          token: ${oc.env:CSP_BOT_SVC_KEY}
+    authorizer:
+      _target_: csp_bot.BotAuthorizer
+
+gateway:
+  modules:
+    - /modules/bot
+    - /modules/mount_rest
+    - /modules/mount_controls
+    - /modules/mount_channels_graph
+    - /modules/mount_outputs
+    - /modules/mount_principal_middleware
+```
+
+```bash
+csp-bot-start --config-dir=example +gateway=symphony +bot=grants
+```
+
+When grants are configured but no `BotAuthorizer` is mounted, the bot logs a warning and the gateway does not check them.
+
+### Subjects
+
+A grant's `subjects` name who it applies to:
+
+| Subject           | Matches                                                   |
+| :---------------- | :-------------------------------------------------------- |
+| `svc`             | The csp-gateway principal with that id                    |
+| `group:<name>`    | Every principal in that group                             |
+| `identity:<name>` | The principal linked to that csp-bot identity (see below) |
+
+### Rooms
+
+A room pattern is one of:
+
+- `*`, every room on every backend;
+- `<backend>:*`, every room on one backend, such as `slack:*`;
+- `<backend>:<room>`, where `<room>` is a channel id or a glob matched against channel ids, such as `slack:C0123ABCD` or `slack:C01*`, or a room name without glob characters, such as `symphony:Deploys`.
+
+The backend part cannot be a glob.
+The bot looks up the channel id of each room name once it starts, and uses it only when the backend finds a room with exactly that name; otherwise it logs a warning.
+Grants are checked against the channel id a message is sent to, never against the channel name the message carries.
+
+### Verbs
+
+| Verb      | Allows                                                                             |
+| :-------- | :--------------------------------------------------------------------------------- |
+| `post`    | `POST /api/v1/send/messages_out` for the room                                      |
+| `stage`   | `POST /api/v1/stage/messages_out` for the room                                     |
+| `approve` | Releasing or rejecting someone else's staged message for the room                  |
+| `read`    | Reading `messages_out` for the room                                                |
+| `admin`   | Everything above, approving one's own staged message, and granting rooms it covers |
+
+`edit:own`, `delete:own`, `edit:any`, and `delete:any` are accepted in grants, but nothing checks them yet.
+
+Requests for any channel other than `messages_out` need the verb on `*`.
+A caller with `stage` but not `post` on a room gets a 403 from `/send` that points it to `/stage/messages_out`.
+
+Grants from configuration are fixed.
+Grants added at runtime are kept in the bot's state store, and only someone with `admin` on every room in a grant can add or remove it.
+
+### Message owners
+
+The authorizer stamps each message it allows with `metadata["owner"]`, the principal's id, and `metadata["source"]`, `api` or `staged`, replacing anything the caller set.
+Replies to chat commands get `source` set to `command`.
+To give them an owner, link the principal to the author's identity with `principal_links`, which maps principal ids to identity names:
+
+```yaml
+modules:
+  bot:
+    config:
+      identities:
+        tim:
+          refs: ["slack:U0123ABCD", "symphony:12345"]
+      principal_links:
+        tim: tim
+```
+
+Each linked identity must exist in `identities`.
+The sent-message catalog (`/messages`) keeps `owner` and `source` for each message.
+
+### Audit log
+
+The bot appends an entry to its audit log for each send the authorizer allows, each refused send, stage, or approval, each stage, remove, release, and reject of a staged message, and each grant change.
+An entry has the time, the principal, the action, the room, whether it was allowed, and the message or staging id.
+Entries are kept in the state store under the `csp_bot.audit` namespace for 365 days.
+
 ## Configure an agent model
 
 Install the agent dependencies:

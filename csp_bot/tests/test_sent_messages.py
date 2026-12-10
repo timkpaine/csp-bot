@@ -81,3 +81,13 @@ def test_posted_callback_uses_actual_id_and_falls_back_to_original_room():
     assert record.channel_name == "General" and record.preview == "text"
     bot._record_sent_message("slack", original, Message())
     assert len(bot._sent_messages.page("slack")[0]) == 1
+
+
+def test_sent_message_keeps_owner_and_source():
+    store = SentMessageStore()
+    original = Message(content="hi", channel=Channel(id="C1"), metadata={"owner": "svc", "source": "api"})
+    record = store.record("slack", original, Message(id="m1", content="hi", channel=Channel(id="C1")))
+    assert (record.owner, record.source) == ("svc", "api")
+
+    plain = store.record("slack", Message(content="x", channel=Channel(id="C1")), Message(id="m2", content="x", channel=Channel(id="C1")))
+    assert (plain.owner, plain.source) == ("", "")
